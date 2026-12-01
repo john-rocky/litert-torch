@@ -14,6 +14,7 @@
 # ==============================================================================
 """Export library for HF integration."""
 
+from collections.abc import Callable
 import contextlib
 import copy
 import dataclasses
@@ -539,6 +540,7 @@ def _build_checkpoint_weights_loader(
     *,
     config: Any,
     export_config: exportable_module.ExportableModuleConfig,
+    direct_names_first: bool = False,
 ) -> weights_loader_lib.HFCheckpointWeightsLoader:
   """Builds an `HFCheckpointWeightsLoader` wired to `ModelExtension` hooks.
 
@@ -554,6 +556,8 @@ def _build_checkpoint_weights_loader(
       weight layout adjustments (e.g. Qwen3.5 `odml.qkv_norm_rope`).
     export_config: Active `ExportableModuleConfig`, which selects composite
       weight transformations.
+    direct_names_first: Prefer a raw checkpoint match for the parameter name
+      before calling the extension's `resolve_checkpoint_tensor`.
 
   Returns:
     Configured `HFCheckpointWeightsLoader` instance.
@@ -568,6 +572,33 @@ def _build_checkpoint_weights_loader(
       if hasattr(model, 'get_output_embeddings')
       else None
   )
+  extension_resolver = (
+      resolved_ext.resolve_checkpoint_tensor if resolved_ext is not None else None
+  )
+  tensor_resolver: Callable[..., torch.Tensor | None] | None = (
+      extension_resolver
+  )
+  if direct_names_first and extension_resolver is not None:
+
+    def resolve_direct_name_first(
+        param_name: str,
+        try_load: Callable[[str], torch.Tensor | None],
+        model_config: Any,
+        export_config: exportable_module.ExportableModuleConfig,
+    ) -> torch.Tensor | None:
+      tensor = try_load(param_name)
+      if tensor is not None:
+        return tensor
+      return model_ext_extension.invoke_tensor_resolver(
+          extension_resolver,
+          param_name,
+          try_load,
+          model_config=model_config,
+          export_config=export_config,
+      )
+
+    tensor_resolver = resolve_direct_name_first
+
   return weights_loader_lib.HFCheckpointWeightsLoader(
       model_path,
       tie_word_embeddings=(
@@ -585,11 +616,7 @@ def _build_checkpoint_weights_loader(
       extra_fused_specs=(
           resolved_ext.fused_weight_specs if resolved_ext is not None else ()
       ),
-      tensor_resolver=(
-          resolved_ext.resolve_checkpoint_tensor
-          if resolved_ext is not None
-          else None
-      ),
+      tensor_resolver=tensor_resolver,
       config=config,
       export_config=export_config,
       weights_dir=export_config.weights_dir,
@@ -838,12 +865,15 @@ def load_model(
             model_dtype=model_dtype,
             trust_remote_code=trust_remote_code,
         )
+        # Model patches run after this copy, as after `from_pretrained`.
+        # Skip the resolver for direct matches; call it only for missing names.
         with _build_checkpoint_weights_loader(
             model_path,
             model,
             resolved_ext,
             config=config,
             export_config=export_config,
+            direct_names_first=True,
         ) as ckpt_loader:
           with torch.no_grad():
             for name, param in model.named_parameters():

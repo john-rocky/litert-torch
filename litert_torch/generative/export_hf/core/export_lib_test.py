@@ -25,6 +25,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 from litert_torch.generative.export_hf.core import export_lib
+from litert_torch.generative.export_hf.model_ext import extension as model_ext_extension
+from safetensors import torch as safetensors_torch
+import torch
 
 
 class ExportLibTest(parameterized.TestCase):
@@ -580,6 +583,94 @@ class ExportLibTest(parameterized.TestCase):
     self.assertIs(artifacts.model.generation_config, mock_gen_config)
     self.assertEqual(mock_gen_config.cache_implementation, "static")
     self.assertFalse(mock_gen_config.do_sample)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="v1_direct_name", use_v2=False, checkpoint_key="weight"),
+      dict(
+          testcase_name="v1_mapped_name",
+          use_v2=False,
+          checkpoint_key="renamed.weight",
+      ),
+      dict(testcase_name="v2", use_v2=True, checkpoint_key="weight"),
+  )
+  @mock.patch.object(export_lib, "verify_model_compatibility")
+  @mock.patch.object(export_lib.model_ext_patches, "get_patch_context")
+  @mock.patch.object(export_lib.model_ext_extension, "resolve_model_extension")
+  @mock.patch.object(export_lib, "transformers")
+  def test_load_model_checkpoint_resolver(
+      self,
+      mock_transformers,
+      mock_resolve_ext,
+      mock_patch_context,
+      mock_verify_compatibility,
+      use_v2,
+      checkpoint_key,
+  ):
+    del mock_patch_context, mock_verify_compatibility
+    resolver_calls = []
+
+    class PlainModel(torch.nn.Module):
+
+      def __init__(self, config):
+        super().__init__()
+        del config
+        self.weight = torch.nn.Parameter(torch.zeros(2))
+
+    class TestExtension(model_ext_extension.ModelExtension):
+
+      def get_hf_model_cls(self, task, model_config, export_config):
+        del task, model_config, export_config
+        return PlainModel
+
+      def resolve_checkpoint_tensor(
+          self, param_name, try_load, model_config=None, export_config=None
+      ):
+        del model_config, export_config
+        resolver_calls.append(param_name)
+        if param_name != "weight":
+          return None
+        tensor = try_load(checkpoint_key)
+        if checkpoint_key == "weight" and tensor is not None:
+          return tensor + 1
+        return tensor
+
+    ext = TestExtension()
+    mock_resolve_ext.side_effect = lambda model_type, _: (
+        ext if model_type == "plain_test" else None
+    )
+    mock_config = mock.MagicMock()
+    mock_config.model_type = "plain_test"
+    del mock_config.text_config
+    mock_transformers.AutoConfig.from_pretrained.return_value = mock_config
+    export_config = export_lib.exportable_module_config.ExportableModuleConfig(
+        model=self.test_dir,
+        use_v2=use_v2,
+        use_random_weights=False,
+    )
+
+    if use_v2:
+      with mock.patch.object(
+          export_lib.weights_loader_lib, "HFCheckpointWeightsLoader"
+      ) as mock_loader:
+        export_lib.load_model(self.test_dir, export_config)
+      self.assertEqual(
+          mock_loader.call_args.kwargs["tensor_resolver"],
+          ext.resolve_checkpoint_tensor,
+      )
+      return
+
+    expected = torch.tensor([0.25, -0.5])
+    safetensors_torch.save_file(
+        {checkpoint_key: expected},
+        os.path.join(self.test_dir, "model.safetensors"),
+    )
+    artifacts = export_lib.load_model(self.test_dir, export_config)
+    weight = dict(artifacts.model.named_parameters())["weight"]
+    torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+    if checkpoint_key == "weight":
+      self.assertEmpty(resolver_calls)
+    else:
+      self.assertEqual(resolver_calls, ["weight"])
 
   @parameterized.named_parameters(
       dict(
